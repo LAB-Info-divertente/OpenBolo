@@ -1,0 +1,107 @@
+# Documento di Analisi e Progettazione Architetturale: OpenBolo
+
+Ecco un'analisi critica della vostra impostazione. Per garantire il successo di un progetto open source studentesco, è necessario testare la tenuta delle vostre ipotesi di base.
+
+---
+
+## 1. Analisi Critica delle Ipotesi (Sparring Partner)
+
+### Ipotesi A: "Useremo l'API di Leaflet (JS) per la mappa sul mobile"
+
+* **Il problema:** Leaflet renderizza tramite DOM HTML5/Canvas. Usarlo in un'app mobile significa incorporare una `WebView`. Le mappe in WebView consumano molta batteria, hanno performance di rendering inferiori (soprattutto con molti POI) e gesture touch (pinch-to-zoom, rotazione) legnose rispetto a un motore nativo.
+* **Punto di contrasto:** Un utente mobile si aspetta la fluidità di Google Maps. Se la mappa scatta, l'app viene disinstallata.
+* **Alternativa:** Utilizzare motori di rendering vettoriali nativi basati su OpenStreetMap, come **MapLibre GL Native** o, se optate per Flutter, **flutter_map** (che gestisce i tile OSM in modo nativo senza WebView).
+
+### Ipotesi B: "Architettura Model-View-Controller (MVC)"
+
+* **Il problema:** L'MVC classico è superato nello sviluppo mobile moderno, specialmente con framework reattivi (Vue/Svelte o Kotlin Compose). Porta al noto anti-pattern del *"Massive View Controller"*, dove il controller diventa un collo di bottiglia non testabile. Inoltre, gestire lo stato di una mappa (es. marker selezionato vs scheda di dettaglio aperta) in MVC puro è prono a desincronizzazioni.
+* **Alternativa:** **MVVM (Model-View-ViewModel)** o **MVI (Model-View-Intent)**. Separare nettamente lo stato della UI (dichiarativa) dalla logica di business.
+
+### Ipotesi C: "Segnalazioni senza account con moderazione"
+
+* **Il problema:** Un'API pubblica che accetta scritture anonime sul database senza autenticazione è esposta a spam automatizzato, attacchi di vandalismo e saturazione dello storage.
+* **Punto di contrasto:** Come bloccate un utente malevolo che invia 5.000 POI falsi al minuto?
+* **Alternativa:** Implementare un sistema di **Device Fingerprinting** (es. UUID generato al primo avvio e salvato nel portachiavi di sistema) unito a un rigido **Rate Limiting** lato server (es. max 3 segnalazioni al giorno per IP/Device).
+
+### Ipotesi D: "Lavoro libero sui moduli, senza ruoli assegnati"
+
+* **Il problema:** La sindrome del *Bazaar* non gestito. Senza un *Code Owner* per modulo o una definizione rigida delle interfacce (API Contracts), finirete per scrivere codice duplicato o incompatibile.
+* **Alternativa:** Non assegnate ruoli gerarchici, ma assegnate la **responsabilità di revisione** (Maintainer di modulo). Definite prima gli schemi JSON di scambio dati (es. tramite OpenAPI/Swagger), poi sviluppate in modo indipendente.
+
+---
+
+## 2. Proposta Architetturale ed Ecosistema Stack
+
+Per un progetto Open Source, manutenibile e multipiattaforma, ecco un'architettura ottimizzata:
+
+```
++-----------------------------------------------------------------------+
+|                            CLIENT MOBILE                              |
+|                                                                       |
+|   +-----------------------+               +-----------------------+   |
+|   |       VIEW (UI)       | <--- Bind --- |   VIEWMODEL (Stato)   |   |
+|   |  (Svelte/Ionic o      |               |  (Gestione logica e   |   |
+|   |   Kotlin Compose)     | --- Azioni -> |   cache mappa)        |   |
+|   +-----------------------+               +-----------------------+   |
+|                                                       |               |
+|                                                Richieste / Dati       |
+|                                                       v               |
+|                                           +-----------------------+   |
+|                                           |    REPOSITORY / API   |   |
+|                                           |  (Client HTTP + Cache)|   |
+|                                           +-----------------------+   |
++-----------------------------------------------------------------------+
+                                                        |
+                                                 HTTPS / REST (GeoJSON)
+                                                        v
++-----------------------------------------------------------------------+
+|                            BACKEND SERVER                             |
+|                                                                       |
+|   +-----------------------+               +-----------------------+   |
+|   |     API GATEWAY /     | ------------> |    LOGICA BUSINESS    |   |
+|   |     RATE LIMITER      |               | (Validazione Geo e    |   |
+|   +-----------------------+               |  code di moderazione) |   |
+|                                           +-----------------------+   |
+|                                                       |               |
+|                                                       v               |
+|                                           +-----------------------+   |
+|                                           |       DATABASE        |   |
+|                                           | (PostgreSQL + PostGIS)|   |
+|                                           +-----------------------+   |
++-----------------------------------------------------------------------+
+
+```
+
+### Scelte Tecnologiche Consigliate
+
+| Livello | Stack Consigliato | Motivazione & Fonti |
+| --- | --- | --- |
+| **Client Frontend** | **Capacitor + Svelte/Vue + MapLibre GL JS** *OPPURE* **Flutter + flutter_map** | Se volete usare JS, usate Capacitor (più moderno di Cordova/Ionic base) e MapLibre vettoriale per performance natie (Fonte: *MapLibre Documentation*). Flutter offre la migliore resa cross-platform per app basate su mappe (Fonte: *Flutter Dev*). |
+| **Pattern Client** | **MVVM** | Permette il reactive data binding. Quando i POI vengono scaricati, la mappa si aggiorna automaticamente reagendo al cambio di stato. |
+| **Backend** | **Go (Golang)** o **Node.js (Fastify)** | Go garantisce consumi di RAM minimi sul server e altissima concorrenza per le richieste geografiche (Fonte: *Go.dev use cases*). |
+| **Database** | **PostgreSQL + PostGIS** | Lo standard de-facto e open source per le query spaziali. Permette di fare query del tipo: *"Trova tutte le fontanelle nel raggio di 500m da queste coordinate"* in millisecondi (Fonte: *PostGIS Manual*). |
+| **Protocollo Dati** | **GeoJSON** | Formato standard RFC 7946 per lo scambio di dati geografici, nativamente supportato da PostGIS e da tutte le librerie di mappe. |
+
+---
+
+## 3. Strategia Innovativa per i POI: Il Modello "Staging"
+
+Per gestire la moderazione senza sovraccaricare il database principale, strutturate il database con due tabelle (o un flag di stato):
+
+1. `pois` (Punti attivi, visibili a tutti).
+2. `pois_staging` (Punti in attesa di approvazione).
+
+**Il tocco innovativo (Gamification/Crowdsourcing distribuito):** Invece di far gravare la moderazione solo su di voi, permettete agli utenti stessi di votare l'affidabilità di un POI in attesa (es. "Confermi che esiste questo microonde? Sì/No"). Raggiunto un punteggio di *trust* (es. +5), il POI passa automaticamente in produzione.
+
+---
+
+## Fonti di Riferimento
+
+* **Progettazione Mappe Mobile:** [MapLibre Native vs WebViews](https://maplibre.org/)
+* **Architettura Dati Geografici:** [PostGIS Spatial Queries](https://postgis.net/documentation/)
+* **Sicurezza API Anonime:** [OWASP Automated Threat Handbook](https://owasp.org/www-project-automated-threats-to-web-applications/)
+* **Standard Dati:** [RFC 7946 - The GeoJSON Format](https://datatracker.ietf.org/doc/html/rfc7946)
+
+---
+
+Visto che la discussione sul linguaggio lato client è ancora aperta, preferite massimizzare la velocità di sviluppo riutilizzando le vostre competenze web (Svelte/Vue), oppure siete disposti ad adottare un framework compilato nativamente (Flutter/Kotlin Multiplatform) per garantire prestazioni grafiche superiori sulla mappa?
